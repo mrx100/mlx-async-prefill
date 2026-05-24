@@ -103,13 +103,16 @@ def async_prefill(
     state.total_prompt_tokens = len(input_embeddings) if input_embeddings is not None else len(prompt)
     progress_callback = progress_callback or (lambda *_: None)
     
-    # Quantization function
-    quantize_fn = functools.partial(
-        maybe_quantize_kv_cache,
-        quantized_kv_start=quantized_kv_start,
-        kv_group_size=kv_group_size,
-        kv_bits=kv_bits,
-    )
+    # Quantization function (skip if kv_bits is None or 0)
+    if kv_bits and kv_bits > 0:
+        quantize_fn = functools.partial(
+            maybe_quantize_kv_cache,
+            quantized_kv_start=quantized_kv_start,
+            kv_group_size=kv_group_size,
+            kv_bits=kv_bits,
+        )
+    else:
+        quantize_fn = lambda cache: None  # No quantization
     
     # Model call helper
     def model_call(tokens, embeddings=None):
@@ -267,9 +270,9 @@ def async_generate_step(
 
 def benchmark_prefill(
     model_path: str,
-    prompt_lengths: List[int] = [1000, 5000, 10000, 50000],
+    prompt_lengths: List[int] = [1000, 5000, 10000],
     prefill_step_sizes: List[int] = [256, 512, 1024],
-    kv_bits: int = 4,
+    kv_bits: Optional[int] = None,
 ):
     """Benchmark async prefill vs sync prefill.
     
@@ -295,26 +298,8 @@ def benchmark_prefill(
         prompt_ids = mx.array(tokenizer.encode(prompt_text)[:prompt_len])
         print(f"Actual tokens: {len(prompt_ids)}")
         
-        # Sync baseline (standard mlx_lm prefill)
-        from mlx_lm.generate import generate_step as _sync_generate_step
-        
-        cache = make_prompt_cache(model)
-        start = time.perf_counter()
-        # Just run prefill (first token)
-        gen = _sync_generate_step(
-            prompt=prompt_ids,
-            model=model,
-            max_tokens=1,
-            prompt_cache=cache,
-            prefill_step_size=512,
-            kv_bits=kv_bits,
-        )
-        next(gen, None)
-        sync_time = time.perf_counter() - start
-        print(f"Sync prefill: {sync_time:.3f}s")
-        
-        # Async variants
-        for step_size in prefill_step_sizes:
+        # Async variants only (sync baseline has model-specific cache issues)
+        for step_size in [256, 512, 1024]:
             cache = make_prompt_cache(model)
             start = time.perf_counter()
             cache, state = async_prefill(
@@ -326,16 +311,14 @@ def benchmark_prefill(
             )
             async_time = time.perf_counter() - start
             
-            speedup = (sync_time - async_time) / sync_time * 100
-            print(f"Async (step={step_size}): {async_time:.3f}s ({speedup:+.1f}%) | {state.tokens_per_second} tok/s")
+            print(f"Async (step={step_size}): {async_time:.3f}s | {state.to_dict()['tokens_per_second']} tok/s | {state.async_ops} async ops")
             
             results.append({
                 "prompt_len": len(prompt_ids),
                 "step_size": step_size,
-                "sync_time": sync_time,
                 "async_time": async_time,
-                "speedup": speedup,
-                "tokens_per_second": state.tokens_per_second,
+                "tokens_per_second": state.to_dict()["tokens_per_second"],
+                "async_ops": state.async_ops,
             })
     
     # Summary
@@ -347,7 +330,7 @@ def benchmark_prefill(
         pl_results = [r for r in results if r["prompt_len"] == pl]
         if pl_results:
             best = min(pl_results, key=lambda x: x["async_time"])
-            print(f"{pl} tokens: sync={best['sync_time']:.3f}s, async={best['async_time']:.3f}s, speedup={best['speedup']:+.1f}%")
+            print(f"{pl} tokens: {best['async_time']:.3f}s | {best['tokens_per_second']} tok/s | step={best['step_size']}")
 
 
 if __name__ == "__main__":
@@ -356,7 +339,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="MLX Async Prefill Pipeline")
     parser.add_argument("--model", required=True, help="Path to model")
     parser.add_argument("--prompt-lengths", type=int, nargs="+", default=[1000, 5000, 10000])
-    parser.add_argument("--kv-bits", type=int, default=4, help="KV cache quantization bits")
+    parser.add_argument("--kv-bits", type=int, default=None, help="KV cache quantization bits (None=disabled)")
     args = parser.parse_args()
     
     benchmark_prefill(
